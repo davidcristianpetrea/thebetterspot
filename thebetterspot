@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# TheBetterSpot clean launcher (GUI by default, or pass --cli / subcommands)
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python
+export PYTHONPATH="${SCRIPT_DIR}/src${PYTHONPATH:+:${PYTHONPATH}}"
+
+PYTHON_BIN="${SCRIPT_DIR}/.venv.nosync/bin/python"
+if [ ! -x "${PYTHON_BIN}" ]; then
+    PYTHON_BIN="${SCRIPT_DIR}/.venv/bin/python"
+fi
+
+if [[ "${1:-}" == "--cli" ]]; then
+    shift
+    exec "${PYTHON_BIN}" -m onthespot.cli "$@"
+else
+    exec "${PYTHON_BIN}" -m onthespot.gui "$@"
+fi

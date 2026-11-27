@@ -1,0 +1,991 @@
+import base64
+import json
+import os
+import platform
+import requests
+import ssl
+import subprocess
+import threading
+import time
+from hashlib import md5
+from io import BytesIO
+from PIL import Image
+from mutagen.flac import Picture
+from mutagen.id3 import ID3, ID3NoHeaderError, WOAS, USLT, TCMP, COMM
+from mutagen.oggvorbis import OggVorbis
+import music_tag
+from .otsconfig import config
+from .runtimedata import get_logger, pending, download_queue
+from .db import is_track_in_playlist, is_downloaded, rebuild_playlist_m3u
+
+logger = get_logger("utils")
+
+# Global lock to serialize API requests across all workers
+_api_request_lock = threading.Lock()
+_rate_limited_until = 0.0
+_rate_limited_auth: dict = {}
+_rate_limit_lock = threading.Lock()
+
+# Per-M3U-file locks to prevent concurrent read-modify-write corruption
+_m3u_file_locks: dict = {}
+_m3u_file_locks_lock = threading.Lock()
+
+
+def _get_m3u_lock(m3u_path: str) -> threading.Lock:
+    """Return a per-file lock for the given M3U path, creating it if needed."""
+    with _m3u_file_locks_lock:
+        if m3u_path not in _m3u_file_locks:
+            _m3u_file_locks[m3u_path] = threading.Lock()
+        return _m3u_file_locks[m3u_path]
+
+
+class SSLAdapter(requests.adapters.HTTPAdapter):
+    def __init__(self, ssl_context, *args, **kwargs):
+        self.ssl_context = ssl_context
+        super().__init__(*args, **kwargs)
+
+    def init_poolmanager(self, *args, **kwargs):
+        context = self.ssl_context
+        return super().init_poolmanager(*args, ssl_context=context, **kwargs)
+
+
+_default_session = None
+_default_ssl_session = None
+
+def get_shared_session(use_ssl):
+    global _default_session, _default_ssl_session
+    if use_ssl:
+        if _default_ssl_session is None:
+            with _api_request_lock:
+                if _default_ssl_session is None:
+                    _default_ssl_session = requests.Session()
+                    ctx = ssl.create_default_context()
+                    ctx.verify_mode = ssl.CERT_REQUIRED
+                    _default_ssl_session.mount('https://', SSLAdapter(ssl_context=ctx))
+        return _default_ssl_session
+    else:
+        if _default_session is None:
+            with _api_request_lock:
+                if _default_session is None:
+                    _default_session = requests.Session()
+        return _default_session
+
+def make_call(url, params=None, headers=None, session=None, skip_cache=False, text=False, use_ssl=False, max_retry_after=15):
+    global _rate_limited_until
+    if not skip_cache:
+        request_key = md5(f'{url}'.encode()).hexdigest()
+        req_cache_file = os.path.join(config.get('_cache_dir'), 'reqcache', request_key + '.json')
+        os.makedirs(os.path.dirname(req_cache_file), exist_ok=True)
+        if os.path.isfile(req_cache_file):
+            logger.info(f'[CACHE HIT] Retrieved from cache | URL: {url} | MD5: {request_key} | File: {req_cache_file}')
+            try:
+                with open(req_cache_file, 'r', encoding='utf-8') as cf:
+                    if text:
+                        return cf.read()
+                    json_data = json.load(cf)
+                return json_data
+            except json.JSONDecodeError:
+                logger.error(f'[CACHE ERROR] Invalid JSON data | URL: {url} | MD5: {request_key} | File: {req_cache_file}')
+                return None
+        logger.info(f'[CACHE MISS] Not found in cache, fetching from API | URL: {url} | MD5: {request_key} | File: {req_cache_file}')
+
+    if session is None:
+        session = get_shared_session(use_ssl)
+
+    # Retry logic with exponential backoff
+    max_retries = config.get('api_retry_max_attempts', 3)
+    base_delay = config.get('api_retry_base_delay', 2)
+    max_delay = config.get('api_retry_max_delay', 60)
+
+    auth_key = headers.get('Authorization') if isinstance(headers, dict) else None
+
+    for attempt in range(max_retries):
+        # Check rate-limit timestamp (per-token or global) without holding _api_request_lock
+        with _rate_limit_lock:
+            now = time.time()
+            wait_time = 0.0
+            if auth_key and auth_key in _rate_limited_auth:
+                wait_time = _rate_limited_auth[auth_key] - now
+            elif not auth_key:
+                wait_time = _rate_limited_until - now
+
+        if wait_time > 0:
+            if wait_time > max_retry_after:
+                logger.warning(f"Auth token rate limited ({wait_time:.1f}s > max {max_retry_after}s). Aborting to allow token fallback for {url}.")
+                return None
+            logger.warning(f"Rate limited. Waiting {wait_time:.1f}s before attempting {url} (attempt {attempt + 1}/{max_retries})")
+            time.sleep(wait_time)
+
+        try:
+            with _api_request_lock:
+                response = session.get(url, headers=headers, params=params, timeout=30)
+        except requests.exceptions.Timeout:
+            delay = min((2 ** attempt) * base_delay, max_delay)
+            logger.warning(f"Timeout on {url}. Retrying in {delay}s (attempt {attempt + 1}/{max_retries})")
+            time.sleep(delay)
+            continue
+        except requests.exceptions.RequestException as e:
+            logger.error(f"Request exception on {url}: {str(e)}")
+            return None
+
+        # Handle rate limiting (429)
+        if response.status_code == 429:
+            retry_after = response.headers.get('Retry-After')
+            if retry_after and retry_after.isdigit():
+                delay = int(retry_after) + 1  # Add 1 second buffer
+            else:
+                delay = min((2 ** attempt) * base_delay, max_delay)
+
+            with _rate_limit_lock:
+                if auth_key:
+                    _rate_limited_auth[auth_key] = time.time() + delay
+                else:
+                    _rate_limited_until = max(_rate_limited_until, time.time() + delay)
+
+            if delay > max_retry_after:
+                logger.warning(f"Rate limited (429) on {url} with Retry-After {delay}s (> max {max_retry_after}s). Aborting to allow fallback.")
+                return None
+            logger.warning(f"Rate limited (429) on {url}. Backing off {delay}s (attempt {attempt + 1}/{max_retries})")
+            time.sleep(delay)
+            continue
+
+        # Handle server errors with retry (500, 502, 503, 504)
+        elif response.status_code in (500, 502, 503, 504):
+            delay = min((2 ** attempt) * base_delay, max_delay)
+            logger.warning(f"Server error ({response.status_code}) on {url}. Retrying in {delay}s (attempt {attempt + 1}/{max_retries})")
+            time.sleep(delay)
+            continue
+
+        # Handle not found (404) - don't retry, return None
+        elif response.status_code == 404:
+            logger.warning(f"Not found (404) for {url}")
+            return None
+
+        # Success - cache and return
+        elif response.status_code == 200:
+            if not skip_cache:
+                try:
+                    with open(req_cache_file, 'w', encoding='utf-8') as cf:
+                        cf.write(response.text)
+                    logger.info(f'[CACHE WRITE] Stored to cache | URL: {url} | MD5: {request_key} | File: {req_cache_file}')
+                except Exception as e:
+                    logger.warning(f"Failed to write reqcache: {e}")
+            if text:
+                return response.text
+            try:
+                return json.loads(response.text)
+            except json.JSONDecodeError:
+                logger.error(f"Failed to parse JSON response for {url}")
+                return None
+
+        # Other status codes
+        else:
+            logger.warning(f"Request error {response.status_code}: {url}")
+            return None
+
+    # All retries exhausted
+    logger.warning(f"Max retries ({max_retries}) exhausted for {url}")
+    return None
+
+
+def format_local_id(item_id):
+    suffix = 0
+    local_id = f"{item_id}-{suffix}"
+    while local_id in download_queue or local_id in pending:
+        suffix += 1
+        local_id = f"{item_id}-{suffix}"
+    return local_id
+
+
+def is_latest_release():
+    if not config.get("check_for_updates"):
+        return True
+    url = "https://api.github.com/repos/justin025/onthespot/releases/latest"
+    try:
+        response = requests.get(url, timeout=5)
+        if response.status_code == 200:
+            current_raw = config.get("version", "1.2.2").lstrip('v')
+            release_data = response.json()
+            latest_raw = (release_data.get('tag_name') or release_data.get('name') or '').lstrip('v')
+
+            def parse_ver(v_str):
+                parts = re.findall(r'\d+', v_str)
+                return tuple(int(p) for p in parts[:3]) if parts else (0, 0, 0)
+
+            cur_tuple = parse_ver(current_raw)
+            latest_tuple = parse_ver(latest_raw)
+
+            # Upstream v2.x is a major rewrite (PyQt6) that is incompatible with macOS Monterey / custom fork features
+            if latest_tuple[0] > cur_tuple[0]:
+                logger.info(f"Ignoring upstream release v{latest_raw} (major version rewrite incompatible with Monterey / custom build)")
+                return True
+
+            if latest_tuple > cur_tuple:
+                logger.info(f"Update Available: v{latest_raw} > v{current_raw}")
+                return False
+    except Exception as e:
+        logger.debug(f"Update check failed: {e}")
+    return True
+
+
+def open_item(item):
+    if platform.system() == 'Windows':
+        os.startfile(item)
+    elif platform.system() == 'Darwin':  # For MacOS
+        subprocess.Popen(['open', item])
+    else:  # For Linux and other Unix-like systems
+        subprocess.Popen(['xdg-open', item])
+
+
+def sanitize_data(value):
+    if value is None:
+        return ''
+    char = config.get("illegal_character_replacement")
+    if os.name == 'nt':
+        illegal_chars = ['\\', '/', ':', '*', '?', '"', '<', '>', '|']
+        for illegal_char in illegal_chars:
+            value = value.replace(illegal_char, char)
+        while value.endswith('.') or value.endswith(' '):
+            value = value[:-1]
+    else:
+        value = value.replace('/', char)
+    return value
+
+
+def translate(string):
+    try:
+        response = requests.get(
+            f"https://translate.googleapis.com/translate_a/single?dj=1&dt=t&dt=sp&dt=ld&dt=bd&client=dict-chrome-ex&sl=auto&tl={config.get('language')}&q={string}"
+        )
+        return response.json()["sentences"][0]["trans"]
+    except (requests.exceptions.RequestException, KeyError, IndexError):
+        return string
+
+
+def conv_list_format(items):
+    if len(items) == 0:
+        return ''
+    return (config.get('metadata_separator')).join(items)
+
+
+def format_item_path(item, item_metadata):
+    if config.get("translate_file_path"):
+        name = translate(item_metadata.get('title'))
+        album = translate(item_metadata.get('album_name'))
+    else:
+        name = item_metadata.get('title')
+        album = item_metadata.get('album_name')
+
+    if item['parent_category'] == 'playlist' and config.get("use_playlist_path"):
+        path = config.get("playlist_path_formatter")
+    elif item['item_type'] == 'track':
+        path = config.get("track_path_formatter")
+    elif item['item_type'] == 'podcast_episode':
+        path = config.get("podcast_path_formatter")
+    elif item['item_type'] == 'movie':
+        path = config.get("movie_path_formatter")
+    elif item['item_type'] == 'episode':
+        path = config.get("show_path_formatter")
+
+    item_path = path.format(
+        # Universal
+        service=sanitize_data(item.get('item_service')).title(),
+        service_id=str(item_metadata.get('item_id')),
+        name=sanitize_data(name),
+        year=sanitize_data(item_metadata.get('release_year')),
+        explicit=sanitize_data(str(config.get('explicit_label')) if item_metadata.get('explicit') else ''),
+
+        # Audio
+        artist=sanitize_data(item_metadata.get('artists')),
+        album=sanitize_data(album),
+        album_artist=sanitize_data(item_metadata.get('album_artists')),
+        album_type=item_metadata.get('album_type', 'single').title(),
+        disc_number=item_metadata.get('disc_number', 1) if not config.get('use_double_digit_path_numbers') else str(item_metadata.get('disc_number', 1)).zfill(2),
+        track_number=item_metadata.get('track_number', 1) if not config.get('use_double_digit_path_numbers') else str(item_metadata.get('track_number', 1)).zfill(2),
+        genre=sanitize_data(item_metadata.get('genre')),
+        label=sanitize_data(item_metadata.get('label')),
+        trackcount=item_metadata.get('total_tracks', 1) if not config.get('use_double_digit_path_numbers') else str(item_metadata.get('total_tracks', 1)).zfill(2),
+        disccount=item_metadata.get('total_discs', 1) if not config.get('use_double_digit_path_numbers') else str(item_metadata.get('total_discs', 1)).zfill(2),
+        isrc=str(item_metadata.get('isrc')),
+        playlist_name=sanitize_data(item.get('playlist_name')),
+        playlist_owner=sanitize_data(item.get('playlist_by')),
+        playlist_number=sanitize_data(item.get('playlist_number')),
+
+        # Show
+        show_name=sanitize_data(item_metadata.get('show_name')),
+        season_number=item_metadata.get('season_number', 1) if not config.get('use_double_digit_path_numbers') else str(item_metadata.get('season_number', 1)).zfill(2),
+        episode_number=item_metadata.get('episode_number', 1) if not config.get('use_double_digit_path_numbers') else str(item_metadata.get('episode_number', 1)).zfill(2),
+    )
+
+    return item_path
+
+
+def convert_audio_format(filename, bitrate, default_format):
+    if os.path.isfile(os.path.abspath(filename)):
+        target_path = os.path.abspath(filename)
+        file_name = os.path.basename(target_path)
+        filetype = os.path.splitext(file_name)[1]
+        file_stem = os.path.splitext(file_name)[0]
+
+        temp_name = os.path.join(os.path.dirname(target_path), "~" + file_stem + filetype)
+
+        if os.path.isfile(temp_name):
+            os.remove(temp_name)
+
+        os.rename(filename, temp_name)
+        # Prepare default parameters
+        # Existing command initialization
+        command = [config.get('_ffmpeg_bin_path'), '-i', temp_name]
+
+        # Set log level based on environment variable
+        if int(os.environ.get('SHOW_FFMPEG_OUTPUT', 0)) == 0:
+            command += ['-loglevel', 'error', '-hide_banner', '-nostats']
+
+        # Check if media format is service default
+
+        if filetype == default_format and config.get('use_custom_file_bitrate'):
+            command += ['-b:a', bitrate]
+        elif filetype == default_format:
+            command += ['-c:a', 'copy']
+        else:
+            command += [
+                #'-f', filetype.split('.')[1],
+                '-ac', '2',
+                '-ar', f'{config.get("file_hertz") if filetype != ".opus" else 48000}',
+                '-b:a', bitrate
+                ]
+
+        # Add user defined parameters
+        for param in config.get('ffmpeg_args'):
+            command.append(param)
+
+        # Add output parameter at last
+        # Add output parameter at last
+        output_temp_name = filename + '.tmp' + filetype
+        command += [output_temp_name]
+        logger.debug(
+            f'Converting media with ffmpeg. Built commandline {command}'
+            )
+        # Run subprocess with CREATE_NO_WINDOW flag on Windows
+        # close_fds=True prevents inheriting non-blocking fds from librespot (EAGAIN/errno 35 on macOS)
+        try:
+            if os.name == 'nt':
+                subprocess.check_call(command, shell=False, creationflags=subprocess.CREATE_NO_WINDOW)
+            else:
+                subprocess.check_call(command, shell=False, close_fds=True)
+            os.replace(output_temp_name, filename)
+        finally:
+            if os.path.isfile(temp_name):
+                try: os.remove(temp_name)
+                except OSError: pass
+            if os.path.isfile(output_temp_name):
+                try: os.remove(output_temp_name)
+                except OSError: pass
+
+
+def convert_video_format(item, output_path, output_format, video_files, item_metadata):
+    target_path = os.path.abspath(output_path)
+    file_name = os.path.basename(target_path)
+    filetype = os.path.splitext(file_name)[1]
+    file_stem = os.path.splitext(file_name)[0]
+
+    temp_file_path = os.path.join(os.path.dirname(target_path), "~" + file_stem + filetype) + '.' + output_format
+
+    # Prepare default parameters
+    # Existing command initialization
+    command = [config.get('_ffmpeg_bin_path')]
+
+    current_type = ''
+    format_map = []
+    for map_index, file in enumerate(video_files):
+        if current_type != file["type"]:
+            i = 0
+            current_type = file["type"]
+        command += ['-i', file['path']]
+
+        if current_type != 'chapter':
+            format_map += ['-map', f'{map_index}:{current_type[:1]}']
+            if file.get('language'):
+                language = file.get('language')
+                format_map += [f'-metadata:s:{current_type[:1]}:{i}', f'title={file.get("language")}']
+                format_map += [f'-metadata:s:{current_type[:1]}:{i}', f'language={file.get("language")[:2]}']
+
+        i += 1
+
+    format_map += [f'-metadata', f'title={item_metadata.get("title")}']
+    #format_map += [f'-metadata', f'genre={item_metadata.get("genre")}']
+    format_map += [f'-metadata', f'copyright={item_metadata.get("copyright")}']
+    format_map += [f'-metadata', f'description={item_metadata.get("description")}']
+    #format_map += [f'-metadata', f'year={item_metadata.get("release_year")}']
+    # TV Show Specific Tags
+    if item['item_type'] == 'episode':
+        format_map += [f'-metadata', f'show={item_metadata.get("show_name")}']
+        format_map += [f'-metadata', f'episode_id={item_metadata.get("episode_number")}']
+        format_map += [f'-metadata', f'tvsn={item_metadata.get("season_number")}']
+
+    command += format_map
+
+    # Set log level based on environment variable
+    if int(os.environ.get('SHOW_FFMPEG_OUTPUT', 0)) == 0:
+        command += ['-loglevel', 'error', '-hide_banner', '-nostats']
+
+    # Add user defined parameters
+    for param in config.get('ffmpeg_args'):
+        command.append(param)
+
+    command += ['-c', 'copy']
+    if output_format == 'mp4':
+        command += ['-c:s', 'mov_text']
+
+    # Add output parameter at last
+    command += [temp_file_path]
+    logger.debug(
+        f'Converting media with ffmpeg. Built commandline {command}'
+        )
+    # Run subprocess with CREATE_NO_WINDOW flag on Windows
+    if os.name == 'nt':
+        subprocess.check_call(command, shell=False, creationflags=subprocess.CREATE_NO_WINDOW)
+    else:
+        subprocess.check_call(command, shell=False, close_fds=True)
+
+    for file in video_files:
+        if os.path.exists(file['path']):
+            os.remove(file['path'])
+
+    os.rename(temp_file_path, output_path + '.' + output_format)
+
+
+def embed_metadata(item, metadata):
+    if os.path.isfile(os.path.abspath(item['file_path'])):
+        target_path = os.path.abspath(item['file_path'])
+        file_name = os.path.basename(target_path)
+        filetype = os.path.splitext(file_name)[1]
+        file_stem = os.path.splitext(file_name)[0]
+
+        temp_name = os.path.join(os.path.dirname(target_path), "~" + file_stem + filetype)
+
+        if os.path.isfile(temp_name):
+            os.remove(temp_name)
+
+        os.rename(item['file_path'], temp_name)
+        # Prepare default parameters
+        # Existing command initialization
+        command = [config.get('_ffmpeg_bin_path'), '-i', temp_name]
+
+        if int(os.environ.get('SHOW_FFMPEG_OUTPUT', 0)) == 0:
+            command += ['-loglevel', 'error', '-hide_banner', '-nostats']
+
+        command += ['-c:a', 'copy']
+
+        # Append metadata
+        #
+        # https://www.jthink.net/jaudiotagger/tagmapping.html
+        # https://wiki.multimedia.cx/index.php?title=FFmpeg_Metadata
+
+        if config.get("embed_branding"):
+            branding = "Downloaded by OnTheSpot, https://github.com/justin025/onthespot"
+            if filetype == '.mp3':
+                # Incorrectly embedded to TXXX:TCMP, patch sent upstream
+                command += ['-metadata', 'COMM={}'.format(branding)]
+            else:
+                command += ['-metadata', 'comment={}'.format(branding)]
+
+        if config.get("embed_service_id"):
+            command += ['-metadata', f'{item["item_service"]}id={item["item_id"]}']
+
+        total_discs = metadata.get('total_discs') or 1
+        total_tracks = metadata.get('total_tracks') or 1
+
+        for key in list(metadata.keys()):
+            value = metadata[key]
+            if value is None or str(value).strip() in ('', 'None'):
+                continue
+
+            if key == 'artists' and config.get("embed_artist"):
+                command += ['-metadata', 'artist={}'.format(value)]
+
+            elif key in ['album_name', 'album'] and config.get("embed_album"):
+                command += ['-metadata', 'album={}'.format(value)]
+
+            elif key in ['album_artists'] and config.get("embed_albumartist"):
+                if filetype in ['.flac', '.ogg', '.opus']:
+                    command += ['-metadata', 'albumartist={}'.format(value)]
+                else:
+                    command += ['-metadata', 'album_artist={}'.format(value)]
+
+            elif key in ['title', 'track_title', 'tracktitle'] and config.get("embed_name"):
+                command += ['-metadata', 'title={}'.format(value)]
+
+            elif key in ['year', 'release_year'] and config.get("embed_year"):
+                command += ['-metadata', 'date={}'.format(value)]
+
+            elif key in ['discnumber', 'disc_number', 'disknumber', 'disk_number'] and config.get("embed_discnumber"):
+                if filetype in ['m4a', 'mp4', 'mov']:
+                    command += ['-metadata', 'disk={}/{}'.format(value, total_discs)]
+                elif filetype in ['.flac', '.ogg', '.opus']:
+                    command += ['-metadata', 'discnumber={}'.format(value)]
+                    command += ['-metadata', 'disctotal={}'.format(total_discs)]
+                else:
+                    command += ['-metadata', 'disc={}/{}'.format(value, total_discs)]
+
+            elif key in ['track_number', 'tracknumber'] and config.get("embed_tracknumber"):
+                if filetype in ['.flac', '.ogg', '.opus']:
+                    command += ['-metadata', 'tracknumber={}'.format(value)]
+                    command += ['-metadata', 'tracktotal={}'.format(total_tracks)]
+                else:
+                    command += ['-metadata', 'track={}/{}'.format(value, total_tracks)]
+
+            elif key == 'genre' and config.get("embed_genre"):
+                command += ['-metadata', 'genre={}'.format(value)]
+
+            elif key == 'performers' and config.get("embed_performers"):
+                if filetype == '.mp3':
+                    command += ['-metadata', 'TPE1={}'.format(value)]
+                else:
+                    command += ['-metadata', 'performer={}'.format(value)]
+
+            elif key == 'producers' and config.get("embed_producers"):
+                if filetype == '.mp3':
+                    command += ['-metadata', 'TIPL={}'.format(value)]
+                else:
+                    command += ['-metadata', 'producer={}'.format(value)]
+
+            elif key == 'writers' and config.get("embed_writers"):
+                if filetype == '.mp3':
+                    command += ['-metadata', 'TEXT={}'.format(value)]
+                else:
+                    command += ['-metadata', 'author={}'.format(value)]
+
+            elif key == 'label' and config.get("embed_label"):
+                if filetype in ['.flac', '.ogg', '.opus']:
+                    command += ['-metadata', 'label={}'.format(value)]
+                else:
+                    command += ['-metadata', 'publisher={}'.format(value)]
+
+            elif key == 'copyright' and config.get("embed_copyright"):
+                command += ['-metadata', 'copyright={}'.format(value)]
+
+            elif key == 'description' and config.get("embed_description"):
+                if filetype == '.mp3':
+                    # Incorrectly embedded to TXXX:COMM, patch sent upstream
+                    command += ['-metadata', 'COMM={}'.format(value)]
+                else:
+                    command += ['-metadata', 'comment={}'.format(value)]
+
+            elif key == 'language' and config.get("embed_language"):
+                if filetype == '.mp3':
+                    command += ['-metadata', 'TLAN={}'.format(value)]
+                else:
+                    command += ['-metadata', 'language={}'.format(value)]
+
+            elif key == 'isrc' and config.get("embed_isrc"):
+                if filetype == '.mp3':
+                    command += ['-metadata', 'TSRC={}'.format(value)]
+                else:
+                    command += ['-metadata', 'isrc={}'.format(value)]
+
+            elif key == 'length' and config.get("embed_length"):
+                if filetype == '.mp3':
+                    command += ['-metadata', 'TLEN={}'.format(value)]
+                else:
+                    command += ['-metadata', 'length={}'.format(value)]
+
+            elif key == 'bpm' and config.get("embed_bpm"):
+                try:
+                    bpm_val = str(round(float(value)))
+                except (ValueError, TypeError):
+                    continue
+                if filetype == '.mp3':
+                    command += ['-metadata', 'TBPM={}'.format(bpm_val)]
+                elif filetype in ['m4a', 'mp4', 'mov']:
+                    command += ['-metadata', 'tmpo={}'.format(bpm_val)]
+                else:
+                    command += ['-metadata', 'bpm={}'.format(bpm_val)]
+
+            elif key == 'key' and config.get("embed_key"):
+                key_val = str(value).strip()
+                if key_val and key_val != 'None':
+                    if filetype == '.mp3':
+                        command += ['-metadata', 'TKEY={}'.format(key_val)]
+                    else:
+                        command += ['-metadata', 'initialkey={}'.format(key_val)]
+
+            elif key == 'album_type' and config.get("embed_compilation"):
+                if filetype == '.mp3':
+                    # Incorrectly embedded to TXXX:TCMP, patch sent upstream
+                    command += ['-metadata', 'TCMP={}'.format(int(value == 'compilation'))]
+                else:
+                    command += ['-metadata', 'compilation={}'.format(int(value == 'compilation'))]
+
+            elif key == 'item_url' and config.get("embed_url"):
+                if filetype == '.mp3':
+                    # Incorrectly embedded to TXXX:WOAS, patch sent upstream
+                    command += ['-metadata', 'WOAS={}'.format(value)]
+                else:
+                    command += ['-metadata', 'website={}'.format(value)]
+
+            elif key == 'lyrics' and config.get("embed_lyrics"):
+                if filetype == '.mp3':
+                    # Incorrectly embedded to TXXX:USLT, patch sent upstream
+                    command += ['-metadata', 'USLT={}'.format(value)]
+                else:
+                    command += ['-metadata', 'lyrics={}'.format(value)]
+
+            elif key == 'explicit' and config.get("embed_explicit"):
+                if filetype == '.mp3':
+                    command += ['-metadata', 'ITUNESADVISORY={}'.format(value)]
+                else:
+                    command += ['-metadata', 'explicit={}'.format(value)]
+
+            elif key == 'upc' and config.get("embed_upc"):
+                command += ['-metadata', 'upc={}'.format(value)]
+
+            elif key == 'time_signature' and config.get("embed_timesignature"):
+                command += ['-metadata', 'timesignature={}'.format(value)]
+
+            elif key == 'acousticness' and config.get("embed_acousticness"):
+                command += ['-metadata', 'acousticness={}'.format(value)]
+
+            elif key == 'danceability' and config.get("embed_danceability"):
+                command += ['-metadata', 'danceability={}'.format(value)]
+
+            elif key == 'instrumentalness' and config.get("embed_instrumentalness"):
+                command += ['-metadata', 'instrumentalness={}'.format(value)]
+
+            elif key == 'liveness' and config.get("embed_liveness"):
+                command += ['-metadata', 'liveness={}'.format(value)]
+
+            elif key == 'loudness' and config.get("embed_loudness"):
+                command += ['-metadata', 'loudness={}'.format(value)]
+
+            elif key == 'speechiness' and config.get("embed_speechiness"):
+                command += ['-metadata', 'speechiness={}'.format(value)]
+
+            elif key == 'energy' and config.get("embed_energy"):
+                command += ['-metadata', 'energy={}'.format(value)]
+
+            elif key == 'valence' and config.get("embed_valence"):
+                command += ['-metadata', 'valence={}'.format(value)]
+
+        # Add output parameter at last
+        filetype = os.path.splitext(item['file_path'])[1]
+        output_temp_name = item['file_path'] + '.tmp' + filetype
+        command += [output_temp_name]
+        logger.debug(
+            f'Embed metadata with ffmpeg. Built commandline {command}'
+            )
+        # Run subprocess with CREATE_NO_WINDOW flag on Windows
+        try:
+            if os.name == 'nt':
+                subprocess.check_call(command, shell=False, creationflags=subprocess.CREATE_NO_WINDOW)
+            else:
+                subprocess.check_call(command, shell=False, close_fds=True)
+            os.replace(output_temp_name, item['file_path'])
+        except Exception as e:
+            logger.warning(f"Failed to embed metadata with ffmpeg for {item['file_path']}: {e}")
+        finally:
+            if os.path.isfile(temp_name):
+                try: os.remove(temp_name)
+                except OSError: pass
+            if os.path.isfile(output_temp_name):
+                try: os.remove(output_temp_name)
+                except OSError: pass
+
+
+def set_music_thumbnail(filename, metadata):
+    image_url = metadata.get('image_url')
+    if not image_url:
+        return
+    temp_name = None
+    image_path = None
+    try:
+        target_path = os.path.abspath(filename)
+        file_name = os.path.basename(target_path)
+        filetype = os.path.splitext(file_name)[1]
+        file_stem = os.path.splitext(file_name)[0]
+
+        temp_name = os.path.join(os.path.dirname(target_path), "~" + file_stem + filetype)
+
+        image_path = os.path.join(os.path.dirname(filename), 'cover')
+        image_path += "." + config.get("album_cover_format")
+
+        # Fetch thumbnail with 15s timeout
+        logger.info(f"Fetching item thumbnail")
+        resp = requests.get(image_url, timeout=15)
+        if resp.status_code != 200:
+            logger.warning(f"Failed to fetch thumbnail from {image_url}: HTTP {resp.status_code}")
+            return
+        img = Image.open(BytesIO(resp.content))
+        buf = BytesIO()
+        if img.mode != 'RGB':
+            img = img.convert('RGB')
+        img.save(buf, format=config.get("album_cover_format"))
+        buf.seek(0)
+        with open(image_path, 'wb') as cover:
+            cover.write(buf.read())
+
+        if not config.get('raw_media_download'):
+            if config.get('embed_cover') and config.get('windows_10_explorer_thumbnails'):
+                with open(image_path, 'rb') as image_file:
+                    image_data = image_file.read()
+                tags = music_tag.load_file(filename)
+                tags['artwork'] = image_data
+                tags.save()
+
+            elif config.get('embed_cover') and filetype not in ('.wav', '.ogg'):
+                if os.path.isfile(temp_name):
+                    os.remove(temp_name)
+
+                os.rename(filename, temp_name)
+
+                command = [config.get('_ffmpeg_bin_path'), '-i', temp_name]
+
+                # Set log level based on environment variable
+                if int(os.environ.get('SHOW_FFMPEG_OUTPUT', 0)) == 0:
+                    command += ['-loglevel', 'error', '-hide_banner', '-nostats']
+
+                command += [
+                    '-i', image_path, '-map', '0:a', '-map', '1:v', '-c', 'copy', '-disposition:v:0', 'attached_pic',
+                    '-metadata:s:v', 'title=Cover', '-metadata:s:v', 'comment=Cover (front), -id3v2_version 1'
+                ]
+
+                command += [filename]
+                logger.debug(
+                    f'Setting thumbnail with ffmpeg. Built commandline {command}'
+                )
+                try:
+                    if os.name == 'nt':
+                        subprocess.check_call(command, shell=False, creationflags=subprocess.CREATE_NO_WINDOW)
+                    else:
+                        subprocess.check_call(command, shell=False, close_fds=True)
+                finally:
+                    if os.path.exists(temp_name):
+                        try: os.remove(temp_name)
+                        except OSError: pass
+
+            elif config.get('embed_cover') and filetype == '.ogg':
+                with open(image_path, 'rb') as image_file:
+                    image_data = image_file.read()
+                tags = OggVorbis(filename)
+                picture = Picture()
+                picture.data = image_data
+                picture.type = 3
+                picture.desc = "Cover"
+                picture.mime = f"image/{config.get('album_cover_format')}"
+                picture_data = picture.write()
+                encoded_data = base64.b64encode(picture_data)
+                vcomment_value = encoded_data.decode("ascii")
+                tags["metadata_block_picture"] = [vcomment_value]
+                tags.save()
+
+    except Exception as e:
+        logger.warning(f"Error setting thumbnail for {filename}: {e}")
+    finally:
+        if temp_name and os.path.exists(temp_name):
+            try: os.remove(temp_name)
+            except OSError: pass
+        if image_path and not config.get('save_album_cover') and os.path.exists(image_path):
+            try: os.remove(image_path)
+            except OSError: pass
+
+
+def fix_mp3_metadata(filename):
+    try:
+        id3 = ID3(filename)
+    except (ID3NoHeaderError, Exception) as e:
+        logger.warning(f"fix_mp3_metadata: cannot load ID3 tags for {filename}: {e}")
+        return
+    try:
+        if 'TXXX:WOAS' in id3 and id3['TXXX:WOAS'].text:
+            id3['WOAS'] = WOAS(url=str(id3['TXXX:WOAS'].text[0]))
+            del id3['TXXX:WOAS']
+        if 'TXXX:USLT' in id3 and id3['TXXX:USLT'].text:
+            id3.add(USLT(encoding=3, lang=u'und', desc=u'desc', text=str(id3['TXXX:USLT'].text[0])))
+            del id3['TXXX:USLT']
+        if 'TXXX:COMM' in id3 and id3['TXXX:COMM'].text:
+            id3['COMM'] = COMM(encoding=3, lang='und', text=str(id3['TXXX:COMM'].text[0]))
+            del id3['TXXX:COMM']
+        if 'TXXX:comment' in id3:
+            del id3['TXXX:comment']
+        if 'TXXX:TCMP' in id3 and id3['TXXX:TCMP'].text:
+            id3['TCMP'] = TCMP(encoding=3, text=str(id3['TXXX:TCMP'].text[0]))
+            del id3['TXXX:TCMP']
+        id3.save()
+    except Exception as e:
+        logger.warning(f"fix_mp3_metadata: error updating ID3 tags for {filename}: {e}")
+
+
+def add_to_m3u_file(item, item_metadata):
+    logger.info(f"Adding {item['file_path']} to m3u")
+
+    # ── Playlist membership guard ──────────────────────────────────────────────
+    # If this track has a known playlist_id (Spotify playlists), verify it is
+    # still a member before writing.
+    playlist_id = item.get('playlist_id')
+    track_id = item.get('item_id')
+    if playlist_id and not is_track_in_playlist(track_id, playlist_id):
+        logger.info(
+            f"[M3U GUARD] Skipping M3U write for '{track_id}': "
+            f"no longer in playlist {playlist_id}"
+        )
+        return
+
+    # If this is part of a Spotify playlist with a playlist_id, use rebuild_playlist_m3u
+    # to guarantee exact Spotify position order fidelity
+    if playlist_id:
+        path = config.get("m3u_path_formatter")
+        m3u_filename = path.format(
+            playlist_name=sanitize_data(item.get('playlist_name', '')),
+            playlist_owner=sanitize_data(item.get('playlist_by', '')),
+        )
+        m3u_filename += "." + config.get("m3u_format")
+        dl_root = config.get("audio_download_path")
+        m3u_path = os.path.join(dl_root, m3u_filename)
+        m3u_lock = _get_m3u_lock(m3u_path)
+        with m3u_lock:
+            if rebuild_playlist_m3u(playlist_id, item.get('playlist_name')):
+                return
+
+    # Fallback for single tracks or non-playlist items
+    path = config.get("m3u_path_formatter")
+    m3u_filename = path.format(
+        playlist_name=sanitize_data(item.get('playlist_name', '')),
+        playlist_owner=sanitize_data(item.get('playlist_by', '')),
+    )
+
+    m3u_filename += "." + config.get("m3u_format")
+    dl_root = config.get("audio_download_path")
+    m3u_path = os.path.join(dl_root, m3u_filename)
+
+    os.makedirs(os.path.dirname(m3u_path), exist_ok=True)
+
+    # Acquire a per-file lock to prevent concurrent read-modify-write races
+    # when multiple download workers finish at the same time.
+    m3u_lock = _get_m3u_lock(m3u_path)
+    with m3u_lock:
+        if not os.path.exists(m3u_path):
+            with open(m3u_path, 'w', encoding='utf-8-sig') as m3u_fh:
+                m3u_fh.write("#EXTM3U\n")
+                if item.get('playlist_id'):
+                    m3u_fh.write(f"#PLAYLIST_ID:{item['playlist_id']}\n")
+
+        EXTINF = config.get('extinf_label').format(
+            service=item.get('item_service', '').title(),
+            service_id=str(item.get('item_id', '')),
+            artist=item_metadata.get('artists', ''),
+            album=item_metadata.get('album_name', ''),
+            album_artist=item_metadata.get('album_artists', ''),
+            album_type=item_metadata.get('album_type', 'single').title(),
+            name=item_metadata.get('title', ''),
+            year=item_metadata.get('release_year', ''),
+            disc_number=item_metadata.get('disc_number', 1) if not config.get('use_double_digit_path_numbers') else str(item_metadata.get('disc_number', 1)).zfill(2),
+            track_number=item_metadata.get('track_number', 1) if not config.get('use_double_digit_path_numbers') else str(item_metadata.get('track_number', 1)).zfill(2),
+            genre=item_metadata.get('genre', ''),
+            label=item_metadata.get('label', ''),
+            explicit=str(config.get('explicit_label')) if item_metadata.get('explicit') else '',
+            trackcount=item_metadata.get('total_tracks', 1) if not config.get('use_double_digit_path_numbers') else str(item_metadata.get('total_tracks', 1)).zfill(2),
+            disccount=item_metadata.get('total_discs', 1) if not config.get('use_double_digit_path_numbers') else str(item_metadata.get('total_discs', 1)).zfill(2),
+            isrc=str(item_metadata.get('isrc', '')),
+            playlist_name=item.get('playlist_name', ''),
+            playlist_owner=item.get('playlist_by', ''),
+            playlist_number=item.get('playlist_number', ''),
+        ).replace(config.get('metadata_separator'), config.get('extinf_separator'))
+
+        # Read current contents to check for duplicates
+        with open(m3u_path, 'r', encoding='utf-8-sig') as m3u_fh:
+            m3u_lines = m3u_fh.readlines()
+            m3u_contents = [line.strip() for line in m3u_lines]
+
+        try:
+            ext_length = round(int(item_metadata['length'])/1000)
+        except Exception:
+            ext_length = '-1'
+        m3u_item_header = f"#EXTINF:{ext_length}, {EXTINF}"
+
+        has_playlist_id = False
+        for line in m3u_contents:
+            if line.startswith("#PLAYLIST_ID:"):
+                has_playlist_id = True
+                break
+
+        needs_rewrite = False
+        if item.get('playlist_id') and not has_playlist_id:
+            if m3u_lines and m3u_lines[0].strip() == "#EXTM3U":
+                m3u_lines.insert(1, f"#PLAYLIST_ID:{item['playlist_id']}\n")
+                needs_rewrite = True
+
+        # Duplicate guard: check both the file path AND, for Spotify items, any
+        # known alternate path for the same track already listed in this M3U.
+        m3u_contents_lower = [line.lower() for line in m3u_contents]
+        already_present = item['file_path'].lower() in m3u_contents_lower
+        if not already_present and item.get('item_id'):
+            # Check whether any OTHER known path for this item_id is already in the M3U
+            _cached_path = is_downloaded(item['item_id'])
+            if _cached_path and _cached_path.lower() in m3u_contents_lower:
+                already_present = True
+
+        if not already_present:
+            m3u_lines.append(f"{m3u_item_header}\n")
+            m3u_lines.append(f"{item['file_path']}\n")
+            needs_rewrite = True
+
+        if needs_rewrite:
+            # Atomic write: write to a temp file then rename
+            m3u_tmp = m3u_path + ".tmp"
+            try:
+                with open(m3u_tmp, 'w', encoding='utf-8-sig') as m3u_fh:
+                    m3u_fh.writelines(m3u_lines)
+                os.replace(m3u_tmp, m3u_path)
+            except Exception:
+                if os.path.exists(m3u_tmp):
+                    try:
+                        os.remove(m3u_tmp)
+                    except OSError:
+                        pass
+                raise
+        else:
+            logger.info(f"{item['file_path']} already exists in the M3U file.")
+
+
+def strip_metadata(item):
+    if os.path.isfile(os.path.abspath(item['file_path'])):
+        target_path = os.path.abspath(item['file_path'])
+        file_name = os.path.basename(target_path)
+        filetype = os.path.splitext(file_name)[1]
+        file_stem = os.path.splitext(file_name)[0]
+
+        temp_name = os.path.join(os.path.dirname(target_path), "~" + file_stem + filetype)
+
+        if os.path.isfile(temp_name):
+            os.remove(temp_name)
+
+        os.rename(item['file_path'], temp_name)
+        # Prepare default parameters
+        # Existing command initialization
+        command = [config.get('_ffmpeg_bin_path'), '-i', temp_name]
+
+        if int(os.environ.get('SHOW_FFMPEG_OUTPUT', 0)) == 0:
+            command += ['-loglevel', 'error', '-hide_banner', '-nostats']
+
+        command += ['-map', '0:a', '-map_metadata', '-1', '-c:a', 'copy']
+
+        # Add output parameter at last
+        command += [item['file_path']]
+        logger.debug(
+            f'Strip metadata with ffmpeg. Built commandline {command}'
+            )
+        # Run subprocess with CREATE_NO_WINDOW flag on Windows
+        if os.name == 'nt':
+            subprocess.check_call(command, shell=False, creationflags=subprocess.CREATE_NO_WINDOW)
+        else:
+            subprocess.check_call(command, shell=False, close_fds=True)
+        os.remove(temp_name)
+
+
+def format_bytes(size):
+    units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB']
+    index = 0
+    while size >= 1024 and index < len(units) - 1:
+        size /= 1024
+        index += 1
+    return f"{size:.2f} {units[index]}"
